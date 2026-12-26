@@ -1,4 +1,4 @@
-const CACHE='jas-v56';
+const CACHE='jas-v57';
 self.addEventListener('install', event=>{
   event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(['./index.html'])).then(()=>self.skipWaiting()));
 });

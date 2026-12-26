@@ -978,12 +978,12 @@ body,button,input,select,textarea{font-size:calc(16px * var(--font-scale));}
 <div class="modal" id="jasLinkModal">
  <div class="sheet">
   <div class="handle"></div><div class="sheetTitle">JAGOS 연동</div>
-  <div id="jasLinkAccount">같은 JAGOS 계정으로 연결하세요.</div>
+  <div id="jasLinkAccount">같은 JAGOS 계정으로 연결하세요.</div><button id="jasLinkSwitch" type="button" hidden>다른 JAGOS 계정으로 연결</button>
   <div id="jasLinkLogin">
    <input id="jasLinkId" autocomplete="username" placeholder="JAGOS 아이디">
    <input id="jasLinkPassword" type="password" autocomplete="current-password" placeholder="비밀번호">
   </div>
-  <label class="jasLinkConfirm"><input id="jasLinkOwnRecords" type="checkbox"> 이 기기의 기존 연장 기록도 내 계정에 연결 (없는 기록만 추가)</label>
+  <label class="jasLinkConfirm"><input id="jasLinkOwnRecords" type="checkbox"><span>이 기기의 기존 연장 기록도 내 계정에 연결 (없는 기록만 추가)</span></label>
   <div id="jasLinkFeedback" role="status">기존 기록은 이 기기에 백업됩니다.</div>
   <div class="sheetActions"><button id="jasLinkBackup">기존 기록 백업</button><button id="jasLinkApply" class="active">연결</button></div>
   <div class="sheetActions"><button id="jasLinkDevice">기기 기록 보기</button><button id="jasLinkClose">CLOSE</button></div>
@@ -3189,7 +3189,7 @@ renderAll();
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-app.js";
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-auth.js";
-import { getFirestore, doc, getDoc, getDocs, collection, query, where, setDoc, onSnapshot, serverTimestamp, arrayUnion, Timestamp, runTransaction } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-firestore.js";
+import { getFirestore, doc, getDoc, getDocFromServer, getDocs, collection, query, where, setDoc, onSnapshot, serverTimestamp, arrayUnion, Timestamp, runTransaction } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-firestore.js";
 
 const firebaseConfig = {
   apiKey: "AIzaSyDto0AprR6IbnTNqNzZ3qt_-piJ_Cbqd_Y",
@@ -3494,13 +3494,32 @@ window.jagosOperationDates={
 
 const DEVICE_LINK_PIN="JAS1_PRELINK_OT_BACKUP_V1";
 const linkModal=document.getElementById('jasLinkModal'),linkFeedback=document.getElementById('jasLinkFeedback');
-let authProfile=null;
+let authProfile=null,linkUseCredentials=false;
 function linkStatus(text){linkFeedback.textContent=text;}
 function linkedUid(){try{return localStorage.getItem(LINK_UID_KEY)||'';}catch(_){return '';}}
 async function approvedProfile(uid){
- const snap=await getDoc(doc(db,'jagosUsers',uid)),p=snap.data();
- if(snap.metadata?.fromCache||!p||p.approved!==true||p.blocked===true||!p.name||!p.team)throw Error('승인된 JAGOS 계정을 확인하지 못했어요.');
+ let snap;
+ try{snap=await getDocFromServer(doc(db,'jagosUsers',uid));}
+ catch(error){
+   if(error.code==='permission-denied')throw Error('계정 정보 조회 권한이 없어요. JAGOS 관리자에게 확인해 주세요.');
+   throw Error('계정 서버에 연결되지 않았어요. 인터넷 연결을 확인하고 다시 시도해 주세요.');
+ }
+ if(dutyAuth.currentUser?.uid!==uid)throw Error('계정이 변경됐어요. 다시 연결해 주세요.');
+ if(snap.metadata?.fromCache)throw Error('서버의 계정 확인이 필요해요. 잠시 후 다시 시도해 주세요.');
+ const p=snap.data();
+ if(!snap.exists()||!p)throw Error('JAGOS에 등록된 계정 정보가 없어요. 기존 JAGOS에서 이름·조 등록을 확인해 주세요.');
+ if(p.blocked===true)throw Error('차단된 계정이에요. JAGOS 관리자에게 문의해 주세요.');
+ if(!String(p.name||'').trim()||!String(p.team||'').trim())throw Error('JAGOS 계정의 이름 또는 조 정보가 없어요. 기존 JAGOS에서 계정 설정을 확인해 주세요.');
+ if(p.approved!==true)throw Error('관리자 승인 대기 중이에요. JAGOS 관리자 메뉴에서 해당 계정을 승인한 후 다시 연결해 주세요.');
  return p;
+}
+function paintLinkAccount(){
+ const user=dutyAuth.currentUser, login=document.getElementById('jasLinkLogin'),switchBtn=document.getElementById('jasLinkSwitch');
+ login.hidden=!!user&&!linkUseCredentials;
+ switchBtn.hidden=!user||linkUseCredentials;
+ let label='';
+ try{const p=JSON.parse(user?.displayName||'null');if(p?.n&&p?.t)label=String(p.n)+' · '+String(p.t).replace(/조$/,'')+'조';}catch(_){}
+ document.getElementById('jasLinkAccount').textContent=user&&!linkUseCredentials?(label?'현재 로그인: '+label:'현재 로그인 계정 확인 가능'):'JAGOS와 같은 아이디·비밀번호로 연결하세요.';
 }
 function loginIdEmail(id){
  const n=String(id||'').normalize('NFKC').trim().toLowerCase().replace(/[^가-힣a-z0-9._-]/g,'').slice(0,20);
@@ -3568,11 +3587,17 @@ async function refreshLinkedMode(user){
 }
 document.getElementById('jasLinkBtn').onclick=()=>{
  linkModal.classList.add('show');
- document.getElementById('jasLinkLogin').hidden=!!dutyAuth.currentUser;
- document.getElementById('jasLinkAccount').textContent=dutyAuth.currentUser?'현재 로그인 계정 확인 가능':'JAGOS와 같은 아이디·비밀번호로 연결하세요.';
+ linkUseCredentials=false;paintLinkAccount();
+ if(!isJas1Linked())document.getElementById('jasLinkOwnRecords').checked=false;
  if(isJas1Linked())linkStatus('JAGOS 개인 연장 기록과 연동 중입니다.');
 };
-document.getElementById('jasLinkClose').onclick=()=>linkModal.classList.remove('show');
+document.getElementById('jasLinkSwitch').onclick=()=>{
+ if(linkBusy)return;
+ linkUseCredentials=true;document.getElementById('jasLinkOwnRecords').checked=false;
+ document.getElementById('jasLinkPassword').value='';paintLinkAccount();
+ linkStatus('선택한 계정으로 다시 확인합니다. 기존 기기 기록은 그대로 유지됩니다.');
+};
+document.getElementById('jasLinkClose').onclick=()=>{document.getElementById('jasLinkPassword').value='';linkModal.classList.remove('show');};
 document.getElementById('jasLinkBackup').onclick=downloadDeviceBackup;
 document.getElementById('jasLinkDevice').onclick=async()=>{try{localStorage.removeItem(LINK_UID_KEY);}catch(_){}await window.jas1SetLinked('','');linkModal.classList.remove('show');};
 document.getElementById('jasLinkApply').onclick=async()=>{
@@ -3581,9 +3606,10 @@ document.getElementById('jasLinkApply').onclick=async()=>{
   linkStatus('기존 기록 백업 확인 중…');
   const {records}=await backupDeviceRecords();
   let user=dutyAuth.currentUser;
-  if(!user){
+  if(!user||linkUseCredentials){
    const id=document.getElementById('jasLinkId').value,password=document.getElementById('jasLinkPassword').value;
-   user=(await signInWithEmailAndPassword(dutyAuth,await loginIdEmail(id),password)).user;document.getElementById('jasLinkPassword').value='';
+   if(!String(password||'').trim())throw Error('비밀번호를 입력해 주세요.');
+   user=(await signInWithEmailAndPassword(dutyAuth,await loginIdEmail(id),password)).user;document.getElementById('jasLinkPassword').value='';linkUseCredentials=false;paintLinkAccount();
   }
   const uid=user.uid,profile=await approvedProfile(uid);
   let allowed={},result={count:0,conflicts:0};
@@ -3596,7 +3622,10 @@ document.getElementById('jasLinkApply').onclick=async()=>{
   localStorage.setItem(LINK_UID_KEY,uid);authProfile=profile;
   await window.jas1SetLinked(uid,profile.name,allowed);refreshAutomaticOvertime(true);
   linkStatus('연동 완료 · '+result.count+'건 새로 연결'+(result.conflicts?' · 기존 계정 값과 다른 '+result.conflicts+'건은 계정 값 유지':'')+' · 원본 보존');
- }catch(error){linkStatus('연결 실패 · '+(error.message||error.code||'연결을 확인해 주세요.')+' · 기존 기기 기록 유지');}
+ }catch(error){
+  const badCredentials=['auth/invalid-credential','auth/wrong-password','auth/user-not-found','auth/invalid-login-credentials'].includes(error.code);
+  linkStatus('연결 실패 · '+(badCredentials?'아이디 또는 비밀번호를 확인해 주세요.':error.message||error.code||'연결을 확인해 주세요.')+' · 기존 기기 기록 유지');
+ }
  finally{linkBusy=false;b.disabled=false;}
 };
 onAuthStateChanged(dutyAuth,refreshLinkedMode);
@@ -3607,10 +3636,10 @@ window.dispatchEvent(new Event("jasFirebaseReady"));
 
 
 <script id="v29-cache-refresh">
-window.__JAS_BUILD__ = "v56";
+window.__JAS_BUILD__ = "v57";
 if(parent===window&&"serviceWorker" in navigator){
   window.addEventListener("load",()=>{
-    navigator.serviceWorker.register("./sw.js?v=56").catch(()=>{});
+    navigator.serviceWorker.register("./sw.js?v=57").catch(()=>{});
   },{once:true});
 }
 </script>
@@ -3622,7 +3651,10 @@ if(parent===window&&"serviceWorker" in navigator){
 #jasLinkModal #jasLinkLogin{display:grid;gap:7px;margin:12px 0}
 #jasLinkModal #jasLinkLogin[hidden]{display:none!important}
 #jasLinkModal input:not([type=checkbox]){width:100%;min-height:42px;padding:8px;border-radius:10px;font-size:16px}
-.jasLinkConfirm{display:flex;gap:8px;align-items:flex-start;font-size:12px;line-height:1.4;margin:12px 0}
+.jasLinkConfirm{display:flex;gap:9px;align-items:center;font-size:12px;line-height:1.4;margin:12px 0}
+#jasLinkModal .jasLinkConfirm input[type="checkbox"]{width:22px!important;height:22px!important;min-width:22px;min-height:22px;padding:0;flex:0 0 22px;accent-color:var(--orange2)}
+#jasLinkSwitch{font-size:12px;padding:8px 12px;margin:2px 0}
+#jasLinkSwitch[hidden]{display:none!important}
 #jasLinkFeedback,#jasLinkAccount{font-size:12px;white-space:normal;overflow-wrap:anywhere;margin:8px 0}
 </style></body>
 </html>
