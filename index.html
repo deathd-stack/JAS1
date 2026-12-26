@@ -954,7 +954,7 @@ body,button,input,select,textarea{font-size:calc(16px * var(--font-scale));}
 <section class="card">
   <div class="current">
     <div class="currentPerson" id="currentPerson">직원 미선택</div>
-    <div id="calendarHint" style="font-size:11px;color:#b9b9bf">날짜를 누르면 연장시간</div>
+    <button id="jasLinkBtn" type="button" style="font-size:11px;padding:6px 9px;border-radius:10px">JAGOS 연결</button>
   </div>
   <div class="monthBar">
     <button id="prevMonth">PREV</button>
@@ -975,6 +975,20 @@ body,button,input,select,textarea{font-size:calc(16px * var(--font-scale));}
   </div>
 </div>
 
+<div class="modal" id="jasLinkModal">
+ <div class="sheet">
+  <div class="handle"></div><div class="sheetTitle">JAGOS 연동</div>
+  <div id="jasLinkAccount">같은 JAGOS 계정으로 연결하세요.</div>
+  <div id="jasLinkLogin">
+   <input id="jasLinkId" autocomplete="username" placeholder="JAGOS 아이디">
+   <input id="jasLinkPassword" type="password" autocomplete="current-password" placeholder="비밀번호">
+  </div>
+  <label class="jasLinkConfirm"><input id="jasLinkOwnRecords" type="checkbox"> 이 기기의 기존 연장 기록도 내 계정에 연결 (없는 기록만 추가)</label>
+  <div id="jasLinkFeedback" role="status">기존 기록은 이 기기에 백업됩니다.</div>
+  <div class="sheetActions"><button id="jasLinkBackup">기존 기록 백업</button><button id="jasLinkApply" class="active">연결</button></div>
+  <div class="sheetActions"><button id="jasLinkDevice">기기 기록 보기</button><button id="jasLinkClose">CLOSE</button></div>
+ </div>
+</div>
 <div class="modal" id="displaySettingsModal">
   <div class="sheet searchSheet">
     <div class="handle"></div>
@@ -1200,7 +1214,55 @@ const earlierDutyOvertime=new Map();
 const earlierDutyRequests=new Map();
 const earlierDutyErrors=new Set();
 let verifiedDutyUid="";
+const DEVICE_OT_KEY="JAS_DUTY_PRIVATE_OT_DEVICE_V1", LINK_UID_KEY="JAS1_LINKED_UID_V1", DEVICE_BACKUP_KEY="JAS1_PRELINK_OT_BACKUP_V1";
+let linkedDeviceRecords={},cloudValues={},cloudAutoValues={},privateMonthWatch="",unsubscribePrivateMonth=null,linkBusy=false;
+const earlierDutyAuto=new Map();
+function isJas1Linked(){return parent===window&&!!verifiedDutyUid&&verifiedDutyUid===jasSharedUserId;}
+function stopPrivateMonth(){if(unsubscribePrivateMonth)unsubscribePrivateMonth();unsubscribePrivateMonth=null;privateMonthWatch="";cloudValues={};cloudAutoValues={};}
+function validDeviceRecords(values){
+ return Object.fromEntries(Object.entries(values||{}).filter(([key,v])=>/^.+::\d{4}-\d{2}-\d{2}$/.test(key)&&typeof v==='number'&&Number.isInteger(v)&&v>=0&&v<=1440));
+}
+async function snapshotDeviceRecords(){
+ let local={},idb={};try{local=JSON.parse(localStorage.getItem(DEVICE_OT_KEY)||"{}")||{};}catch(_){}
+ try{idb=(await readPrivateOvertimeBackup([DEVICE_OT_KEY])).get(DEVICE_OT_KEY)||{};}catch(_){}
+ return validDeviceRecords({...idb,...local});
+}
+async function backupDeviceRecords(){
+ const records=await snapshotDeviceRecords();
+ let backup=null;try{backup=JSON.parse(localStorage.getItem(DEVICE_BACKUP_KEY)||"null");}catch(_){}
+ if(!backup)try{backup=(await readPrivateOvertimeBackup([DEVICE_BACKUP_KEY])).get(DEVICE_BACKUP_KEY)||null;}catch(_){}
+ if(!backup){
+  backup={createdAt:new Date().toISOString(),deviceOvertime:records,legacyStateOvertime:{...oldBrowserDutyOvertime}};
+  // Preserve an immutable separate backup, not the existing device records.
+  await savePrivateOvertimeBackup(DEVICE_BACKUP_KEY,backup);
+ }
+ return {backup,records};
+}
+async function downloadDeviceBackup(){
+ try{
+  const {backup,records}=await backupDeviceRecords();
+  const blob=new Blob([JSON.stringify({...backup,exportedAt:new Date().toISOString(),currentDeviceOvertime:records},null,2)],{type:'application/json'});
+  const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='JAS1_연장시간_백업_'+new Date().toISOString().slice(0,10)+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);
+ }catch(error){document.getElementById('jasLinkFeedback').textContent='백업 파일 준비 실패: '+(error.message||error);}
+}
+function paintJasLink(){
+ const btn=document.getElementById('jasLinkBtn'),label=document.getElementById('jasLinkFeedback');
+ if(btn)btn.textContent=isJas1Linked()?'JAGOS 연동 ✓':'JAGOS 연결';
+ if(label&&isJas1Linked()&&!label.textContent.trim())label.textContent='연결된 계정의 연장시간을 사용합니다. 기존 기기 기록은 백업에 유지됩니다.';
+}
+window.jas1SetLinked=async(uid,name,records={})=>{
+ resetEarlierDutyOvertime();linkedDeviceRecords=validDeviceRecords(records);
+ jasSharedUserId=uid||"";verifiedDutyUid=uid||"";jasAccountName=name||"";
+ document.querySelectorAll('#overtimeModal,#overtimeSummaryModal,#groupOvertimeModal').forEach(m=>m.classList.remove('show'));
+ paintJasLink();renderCalendar();startFirebaseWatch();refreshMainClaimWatch();
+};
+function linkedManualValues(){
+ return {...linkedDeviceRecords,...(privateDutyBackups.get(privateDutyOvertimeKey())||{}),...readLocalUserDutyValues(),...Object.assign({},...earlierDutyOvertime.values()),...cloudValues};
+}
+function readLocalUserDutyValues(){try{return JSON.parse(localStorage.getItem(privateDutyOvertimeKey())||"{}")||{};}catch(_){return {};}}
+
 function resetEarlierDutyOvertime(){
+  stopPrivateMonth();earlierDutyAuto.clear();
   earlierDutyOvertime.clear();
   earlierDutyRequests.clear();
   earlierDutyErrors.clear();
@@ -1516,10 +1578,14 @@ function hydratePrivateDutyOvertime(){
 }
 function overtimeKey(name,date){ return `${name}::${date}`; }
 function privateDutyOvertimeKey(){
-  if(parent===window)return "JAS_DUTY_PRIVATE_OT_DEVICE_V1";
+  if(parent===window)return isJas1Linked()?"JAS_DUTY_PRIVATE_OT_USER_V1_"+verifiedDutyUid:DEVICE_OT_KEY;
   return jasSharedUserId?"JAS_DUTY_PRIVATE_OT_USER_V1_"+jasSharedUserId:"";
 }
 function readPrivateDutyOvertime(){
+  if(isJas1Linked()){
+    const auto={...Object.assign({},...earlierDutyAuto.values()),...cloudAutoValues};
+    return {...Object.fromEntries(Object.entries(auto).filter(([_,v])=>v&&Number.isFinite(Number(v.minutes))).map(([k,v])=>[k,Number(v.minutes)])),...linkedManualValues()};
+  }
   const key=privateDutyOvertimeKey();
   if(!key)return {};
   const earlier=Object.assign({},...earlierDutyOvertime.values());
@@ -1536,8 +1602,17 @@ async function writePrivateDutyOvertime(updates){
   for(const [entry,minutes] of Object.entries(updates)){
     entries[entry]=Math.max(0,Number(minutes)||0);
   }
-  await savePrivateOvertimeBackup(key,entries);
-  privateDutyBackups.set(key,entries);
+  if(isJas1Linked()){
+    const uid=verifiedDutyUid;
+    await window.JASFirebase.savePrivateOvertime(uid,updates);
+    if(!isJas1Linked()||uid!==verifiedDutyUid||key!==privateDutyOvertimeKey())return;
+    if(privateMonthWatch===uid+"/"+Object.keys(updates)[0]?.slice(-10,-3))Object.assign(cloudValues,updates);
+    privateDutyBackups.set(key,entries);
+    try{await savePrivateOvertimeBackup(key,entries);}catch(_){/* Cloud save already succeeded. */}
+  }else{
+    await savePrivateOvertimeBackup(key,entries);
+    privateDutyBackups.set(key,entries);
+  }
 }
 function getOvertimeMinutes(name,date){
   const minutes=Number(readPrivateDutyOvertime()[overtimeKey(name,date)]||0);
@@ -1734,6 +1809,7 @@ function applyDateDial(){
 }
 
 function renderCalendar(){
+  paintJasLink();
   hydratePrivateDutyOvertime();
   const box=document.getElementById("calendar");
   box.innerHTML="";
@@ -2140,7 +2216,7 @@ function loadEarlierDutyOvertime(year,month){
   request.then(entries=>{
     if(earlierDutyRequests.get(key)!==request||verifiedDutyUid!==uid||
        (parent!==window&&jasSharedUserId!==uid))return;
-    earlierDutyOvertime.set(key,entries);
+    earlierDutyOvertime.set(key,entries?.values||{});earlierDutyAuto.set(key,entries?.auto||{});
     earlierDutyErrors.delete(key);
     renderCalendar();
   }).catch(error=>{
@@ -2154,6 +2230,13 @@ function loadEarlierDutyOvertime(year,month){
 function watchFirebaseMonth(year, month){
   if(!scheduleParentActive||!window.JASFirebase?.ready)return;
   const nextKey=`${year}-${String(month).padStart(2,"0")}`;
+  const uid=verifiedDutyUid;
+  if(isJas1Linked()&&privateMonthWatch!==uid+"/"+nextKey){
+    stopPrivateMonth();const tag=uid+"/"+nextKey;privateMonthWatch=tag;
+    unsubscribePrivateMonth=window.JASFirebase.watchPrivateMonth(uid,nextKey,(manual,automatic)=>{
+      if(privateMonthWatch===tag){cloudValues=manual;cloudAutoValues=automatic;renderCalendar();}
+    },()=>{if(privateMonthWatch===tag){stopPrivateMonth();document.getElementById("status").textContent="개인 연장 연결을 확인해 주세요.";}})
+  }
   loadEarlierDutyOvertime(year,month);
   if(firebaseUnsubscribe&&firebaseWatchKey===nextKey)return;
   firebaseWatchKey=nextKey;
@@ -2832,7 +2915,7 @@ function openGroupOvertime(date){
   }
   groupOvertimeDate=date;
   groupOvertimeTitle.textContent=`${currentUnit} · ${date} 연장시간`;
-  groupOtBatchHour.innerHTML=timeOptions(24,0,"시간");
+  groupOtBatchHour.innerHTML='<option value="" selected>시간 선택</option>'+timeOptions(24,-1,"시간");
   groupOtBatchMinute.innerHTML=minuteOptions(0);
   syncOvertimeMinuteLimit(groupOtBatchHour,groupOtBatchMinute);
   groupOtList.innerHTML="";
@@ -2880,7 +2963,10 @@ groupOtToggleAll.onclick=()=>{
   checks.forEach(c=>c.checked=shouldCheck);
   groupOtToggleAll.textContent=shouldCheck?"전체 해제":"전체 선택";
 };
-applyGroupOtBatch.onclick=()=>saveGroupOtRows(selectedGroupOtRows(),()=>Number(groupOtBatchHour.value)*60+Number(groupOtBatchMinute.value));
+applyGroupOtBatch.onclick=()=>{
+ if(groupOtBatchHour.value===""&&Number(groupOtBatchMinute.value)===0){status.textContent="⚠️ 일괄 적용할 시간을 먼저 선택해 주세요.";return;}
+ return saveGroupOtRows(selectedGroupOtRows(),()=>Number(groupOtBatchHour.value)*60+Number(groupOtBatchMinute.value));
+};
 applyGroupOtEach.onclick=()=>saveGroupOtRows(selectedGroupOtRows(),row=>Number(row.querySelector(".groupOtHour").value)*60+Number(row.querySelector(".groupOtMinute").value));
 closeGroupOvertime.onclick=()=>groupOvertimeModal.classList.remove("show");
 groupOvertimeModal.onclick=e=>{if(e.target.id==="groupOvertimeModal")groupOvertimeModal.classList.remove("show")};
@@ -3102,8 +3188,8 @@ renderAll();
 
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-app.js";
-import { getAuth, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-auth.js";
-import { getFirestore, doc, getDoc, setDoc, onSnapshot, serverTimestamp, arrayUnion, Timestamp, runTransaction } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-firestore.js";
+import { getAuth, onAuthStateChanged, signInWithEmailAndPassword } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-auth.js";
+import { getFirestore, doc, getDoc, getDocs, collection, query, where, setDoc, onSnapshot, serverTimestamp, arrayUnion, Timestamp, runTransaction } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-firestore.js";
 
 const firebaseConfig = {
   apiKey: "AIzaSyDto0AprR6IbnTNqNzZ3qt_-piJ_Cbqd_Y",
@@ -3177,6 +3263,20 @@ window.JASFirebase = {
     });
   },
 
+  async savePrivateOvertime(uid,updates){
+    const month=Object.keys(updates)[0]?.slice(-10,-3);
+    if(!isJas1Linked()||dutyAuth.currentUser?.uid!==uid||!month||Object.keys(updates).some(k=>k.slice(-10,-3)!==month))throw Error("개인 계정을 확인해 주세요.");
+    await runTransaction(db,async tx=>{
+      const ref=doc(db,"jasUserOvertime",uid,"months",month),old=(await tx.get(ref)).data()||{};
+      if(!isJas1Linked()||dutyAuth.currentUser?.uid!==uid||old.userId&&old.userId!==uid)throw Error("계정이 변경됐어요.");
+      tx.set(ref,{userId:uid,overtime:updates,updatedAt:serverTimestamp()},{merge:true});
+    });
+  },
+  watchPrivateMonth(uid,month,callback,onError){
+    return onSnapshot(doc(db,"jasUserOvertime",uid,"months",month),snap=>{
+      if(!snap.metadata.hasPendingWrites&&isJas1Linked()&&dutyAuth.currentUser?.uid===uid)callback(snap.data()?.overtime||{},snap.data()?.autoOvertime||{});
+    },onError);
+  },
   async getMyEarlierOvertime(uid,year,month){
     if(dutyAuth.currentUser?.uid!==uid)return {};
     const monthKey=monthDocId(year,month);
@@ -3205,7 +3305,7 @@ window.JASFirebase = {
         if(key.startsWith(prefix)&&Number(minutes)>0)legacy[key]=Number(minutes);
       }
     }
-    return {...legacy,...((!record?.userId||record.userId===uid)?record?.overtime||{}:{})};
+    return {values:{...legacy,...((!record?.userId||record.userId===uid)?record?.overtime||{}:{})},auto:(!record?.userId||record.userId===uid)?record?.autoOvertime||{}:{}};
   },
 
   async getMonth(year,month){
@@ -3221,26 +3321,308 @@ window.JASFirebase = {
   },
 
 };
-onAuthStateChanged(dutyAuth,user=>{
-  const uid=user?.uid||"";
-  if(uid===verifiedDutyUid)return;
-  verifiedDutyUid=uid;
-  resetEarlierDutyOvertime();
-  renderCalendar();
-  startFirebaseWatch();
-});
+
+function todayStr(){return new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Seoul'}).format(new Date());}
+function calendarShift(date,days){const d=new Date(date+'T12:00:00Z');d.setUTCDate(d.getUTCDate()+days);return d.toISOString().slice(0,10);}
+function normalizeCarrier(value){return String(value||'7C').trim().toUpperCase();}
+function getTeamQuery(team,day){return query(collection(db,'memos'),where('team','==',team),where('dayKey','==',day));}
+function sharedPhotoRef(date){return doc(db,'memos','shared_photo_table_'+date);}
+function scheduleAssignmentKey(date,type,flight){const m=String(flight||'').trim().toUpperCase().match(/^(7C|AK|IT|KN)(\d{2,4})$/);return m?[date,type,m[1],Number(m[2])].join('|'):'';}
+function memoCurrentAssignmentVisible(m){return !m.photoPreviousAssignment&&!m.photoPairDetachedFrom;}
+function isFinalLiveStatus(type,remark){const t=String(remark||'').trim().replace(/[\s._-]+/g,'').toUpperCase();return type==='OUTBOUND'?(t==='출발'||/출발완료|이륙|PUSHBACK|DEPARTED|DEPARTURECOMPLETE/.test(t)):(t==='도착'||/도착완료|입항|RAMPIN|ARRIVED|ARRIVALCOMPLETE/.test(t));}
+function validSharedPhotoTable(data,date){
+ if(!data||data.kind!=='shared-photo-table'||data.scheduleDate!==date)return null;
+ try{let rows=JSON.parse(data.rowsJson||'[]');if(!Array.isArray(rows)||!rows.length)return null;return {...data,rows};}catch(_){return null;}
+}
+function sameValue(a,b){const sorted=v=>v&&typeof v==='object'&&!Array.isArray(v)?Object.fromEntries(Object.keys(v).sort().map(k=>[k,sorted(v[k])])):v;return JSON.stringify(sorted(a))===JSON.stringify(sorted(b));}
+window.jagosOperationDates={
+ rowDate:(base,row,type)=>row[14]?.operationDates?.[type]||base,
+ memoDate:(m,type,base)=>m[type+'-OPERATION_DATE']||m[type+'-LIVE_DATE']||base,
+ status:(m,type,base)=>{const d=m[type+'-OPERATION_DATE']||m[type+'-LIVE_DATE']||base,stamp=m[type+'-LIVE_STATUS_DATE'];return (stamp===d||(!stamp&&d===base))?String(m[type+'-LIVE_STATUS']||''):'';},
+ estimate:(m,type,base)=>{const d=m[type+'-OPERATION_DATE']||m[type+'-LIVE_DATE']||base,stamp=m[type+'-LIVE_STATUS_DATE'];return (stamp===d||(!stamp&&d===base))?String(m[type+'-LIVE_EST']||''):'';}
+};
+  const AUTO_OT_KEY='JAGOS_AUTO_OT_V1_';
+  let autoOtBusy=false,autoOtLastRun=0;
+  function autoOtEnabled(uid){return !!uid&&isJas1Linked()&&verifiedDutyUid===uid;}
+  function autoOtStatus(uid,text){try{localStorage.setItem('JAGOS_AUTO_OT_STATUS_'+uid,text);}catch(_){}}
+  function autoOtStart(code){
+    let c=String(code||'').trim().toUpperCase();
+    if(c==='R43')c='RA43';if(c==='R14')c='RP14';
+    const m=c.match(/^(R?)(A|P)(\d{1,3})$/);if(!m)return null;
+    const digits=m[3];let hour=Number(digits),minute=0;
+    if(digits.length===3){if(!digits.endsWith('3'))return null;hour=Number(digits.slice(0,-1));minute=30;}
+    else if(digits.length===2&&digits.endsWith('3')&&m[2]==='A'&&Number(digits[0])>=4&&Number(digits[0])<=9){hour=Number(digits[0]);minute=30;}
+    if(!Number.isInteger(hour)||hour<0||hour>23)return null;
+    const start=hour*60+minute;
+    return {start,threshold:start+(m[1]==='R'?0:540),holiday:m[1]==='R'};
+  }
+  function autoOtMinutes(value){
+    const m=String(value||'').trim().match(/^([01]\d|2[0-3]):?([0-5]\d)$/);
+    return m?Number(m[1])*60+Number(m[2]):null;
+  }
+  function autoOtClock(minutes){return String(Math.floor(minutes/60)%24).padStart(2,'0')+':'+String(minutes%60).padStart(2,'0')+(minutes>=1440?' (+1일)':'');}
+  function autoOtLastForShift(legs,shift){
+    const relevant=legs.filter(leg=>leg.absolute>=shift.start);
+    if(!relevant.length)return null;
+    // Completion time governs the end of the shift; IN adds 40, OUT adds 20.
+    // A later unfinished memo never replaces a confirmed value with an estimate.
+    const ordered=relevant.slice().sort((a,b)=>b.absolute-a.absolute||b.finish-a.finish);
+    if(!ordered[0].confirmed)return null;
+    return ordered[0];
+  }
+  function autoOtLegs(records,table,workDate,team){
+    const assignments=new Map();
+    for(const row of table?.rows||[])for(const [type,c,t,muted] of [['INBOUND',0,4,'mutedIn'],['OUTBOUND',6,10,'mutedOut']]){
+      if(row[14]?.[muted])continue;
+      const service=window.jagosOperationDates.rowDate(workDate,row,type);
+      const key=scheduleAssignmentKey(service,type,row[c]);
+      if(key)assignments.set(key,String(row[t]||'').replace(/조$/,'').toUpperCase());
+    }
+    const legs=new Map();
+    for(const memo of records){
+      if(!memo||memo.jasDeleted||!memoCurrentAssignmentVisible(memo)||String(memo.team||'').toUpperCase()!==team)continue;
+      const base=memo.dayKey||memo.memoDate;
+      if(base!==workDate)continue;
+      for(const type of ['INBOUND','OUTBOUND']){
+        const flag=type==='INBOUND'?'hasIn':'hasOut',prefix=type+'-';
+        if(memo[flag]===false||!memo[prefix+'7C']||memo.jasDeletedDirections?.[type]===true)continue;
+        const service=window.jagosOperationDates.memoDate(memo,type,base);
+        const offset=service===workDate?0:service===calendarShift(workDate,1)?1440:null;
+        if(offset===null)continue;
+        const flight=normalizeCarrier(memo[prefix+'CARRIER']||'7C')+memo[prefix+'7C'];
+        const key=scheduleAssignmentKey(service,type,flight);
+        if(!key)continue;
+        const assigned=assignments.get(key);
+        if(memo.manualMemo!==true&&assigned&&assigned!==team)continue;
+        if(memo.manualMemo!==true&&table&&!assigned&&!memo.photoKeepUntilDeleted)continue;
+        const status=String(window.jagosOperationDates.status(memo,type,base)||'').toUpperCase();
+        if(/취소|결항|CANCEL/.test(status))continue;
+        const final=!/NOTARRIVED|NOTDEPARTED|NOTRAMPIN|NOTPUSHBACK/.test(status)&&isFinalLiveStatus(type,status);
+        const actual=final?autoOtMinutes(window.jagosOperationDates.estimate(memo,type,base)):null;
+        const scheduled=autoOtMinutes(memo[prefix+(type==='INBOUND'?'STA':'STD')]);
+        const observed=actual??scheduled;
+        if(observed===null)continue;
+        const absolute=offset+observed;
+        const entry={flight,type,service,absolute,actual,confirmed:actual!==null,finish:Math.ceil(absolute/10)*10+(type==='INBOUND'?40:20)};
+        const old=legs.get(key);
+        if(!old||(!old.confirmed&&entry.confirmed)||old.confirmed===entry.confirmed&&entry.absolute>old.absolute)legs.set(key,entry);
+      }
+    }
+    return [...legs.values()];
+  }
+  async function refreshAutomaticOvertime(force=false){
+    const uid=dutyAuth.currentUser?.uid;
+    if(!uid||!autoOtEnabled(uid)||autoOtBusy||navigator.onLine===false||document.visibilityState==='hidden')return;
+    if(!force&&Date.now()-autoOtLastRun<55000)return;
+    autoOtBusy=true;autoOtLastRun=Date.now();
+    const stillMine=()=>dutyAuth.currentUser?.uid===uid&&autoOtEnabled(uid);
+    try{
+      const [profile,claims]=await Promise.all([getDoc(doc(db,'jagosUsers',uid)),getDoc(doc(db,'jasDutySchedule','main-claims'))]);
+      if(!stillMine()||profile.metadata?.fromCache||claims.metadata?.fromCache)return;
+      const user=profile.data()||{};
+      if(user.approved!==true||user.blocked===true){autoOtStatus(uid,'승인된 계정만 자동 연장을 계산할 수 있어요.');return;}
+      const groups=[...new Set(Object.values(claims.data()?.claims||{}).filter(c=>c?.ownerId===uid&&/^(?:[1-9]|1\d|2[0-4])조$/.test(c.unit)).map(c=>c.unit))];
+      if(!groups.length){autoOtStatus(uid,'스케줄에서 MAIN 조를 먼저 지정해 주세요.');return;}
+      let local={};try{local=JSON.parse(localStorage.getItem('JAS_DUTY_V1')||'{}')||{};}catch(_){}
+      const today=todayStr(),prior=calendarShift(today,-1),months=new Map(),staged=new Map();
+      let lastSummary='',count=0,waiting=false;
+      for(const date of [today,prior]){
+        const month=date.slice(0,7);
+        if(!months.has(month))months.set(month,await getDoc(doc(db,'jasDutySchedule',month)));
+        const roster=months.get(month);
+        if(!stillMine()||!roster.exists()||roster.metadata?.fromCache)continue;
+        const data=roster.data();
+        // The schedule must be an actual imported roster, not the visual forecast.
+        for(const unit of groups){
+          const team=unit.replace(/조$/,''),names=data.people?.[unit];
+          if(!Array.isArray(names)||!names.length)continue;
+          const [memoSnap,tableSnap]=await Promise.all([getDocs(getTeamQuery(team,date)),getDoc(sharedPhotoRef(date))]);
+          if(!stillMine()||memoSnap.metadata?.fromCache||tableSnap.metadata?.fromCache)continue;
+          const table=validSharedPhotoTable(tableSnap.data(),date);
+          if(table?.memoState==='applying'||table?.memoState==='needs-check'){waiting=true;continue;}
+          const legs=autoOtLegs(memoSnap.docs.map(s=>s.data()),table,date,team);
+          if(date===prior&&!legs.some(leg=>leg.service===today))continue;
+          const updates=staged.get(month)||{};
+          for(const name of names){
+            const key=String(name)+'::'+date;
+            const code=Object.prototype.hasOwnProperty.call(local.edits||{},key)?local.edits[key]:data.schedules?.[name]?.[date];
+            const shift=autoOtStart(code);
+            // Only clear an automatic record when leave/off is explicit.
+            if(!shift){
+              if(/^(?:L|R|연차|휴무)$/i.test(String(code||'').trim()))updates[key]={minutes:0,reason:'연차·휴무',workDate:date,team};
+              continue;
+            }
+            const last=autoOtLastForShift(legs,shift);
+            if(!last){waiting=true;continue;}
+            const raw=last.finish-shift.threshold;
+            const minutes=raw>=20?Math.min(1440,raw):0;
+            updates[key]={minutes,flight:last.flight,direction:last.type,actual:autoOtClock(last.absolute),finish:autoOtClock(last.finish),workDate:date,team,code:String(code)};
+            count++;
+            if(date===today)lastSummary=last.flight+' '+autoOtClock(last.absolute)+' → '+autoOtClock(last.finish);
+          }
+          staged.set(month,updates);
+        }
+      }
+      for(const [month,updates] of staged){
+        if(!stillMine()||!Object.keys(updates).length)continue;
+        const ref=doc(db,'jasUserOvertime',uid,'months',month);
+        await runTransaction(db,async tx=>{
+          const snap=await tx.get(ref);
+          if(!stillMine())return;
+          const existing=snap.data()||{};
+          if(existing.userId&&existing.userId!==uid)throw Error('개인 연장 계정이 일치하지 않아요.');
+          const changed={};
+          for(const [key,value] of Object.entries(updates)){
+            const previous=existing.autoOvertime?.[key];
+            // Zero means no automatic entitlement; avoid creating empty rows.
+            if(value.minutes===0&&!previous)continue;
+            if(!sameValue(previous,value))changed[key]=value;
+          }
+          if(Object.keys(changed).length)tx.set(ref,{userId:uid,autoOvertime:changed,updatedAt:Date.now()},{merge:true});
+        });
+      }
+      if(stillMine())autoOtStatus(uid,waiting?'막탕 실제시간 확정 대기'+(lastSummary?' · '+lastSummary:''):count?'자동 연장 계산 완료'+(lastSummary?' · '+lastSummary:''):'계산할 확정 막탕이 없어요.');
+    }catch(error){if(stillMine())autoOtStatus(uid,'자동 연장 확인 실패 · '+(error.code||error.message||'연결 확인'));console.warn('AUTO OVERTIME',error);}
+    finally{autoOtBusy=false;}
+  }
+  window.addEventListener('storage',event=>{if(event.key===AUTO_OT_KEY+dutyAuth.currentUser?.uid&&event.newValue==='1')refreshAutomaticOvertime(true);});
+  window.addEventListener('message',event=>{
+    if(event.source===window.parent&&event.data?.type==='JAGOS_VIEW_STATE'&&['memo','schedule'].includes(event.data.view))refreshAutomaticOvertime();
+  });
+  setInterval(()=>refreshAutomaticOvertime(),60000);
+
+
+const DEVICE_LINK_PIN="JAS1_PRELINK_OT_BACKUP_V1";
+const linkModal=document.getElementById('jasLinkModal'),linkFeedback=document.getElementById('jasLinkFeedback');
+let authProfile=null;
+function linkStatus(text){linkFeedback.textContent=text;}
+function linkedUid(){try{return localStorage.getItem(LINK_UID_KEY)||'';}catch(_){return '';}}
+async function approvedProfile(uid){
+ const snap=await getDoc(doc(db,'jagosUsers',uid)),p=snap.data();
+ if(snap.metadata?.fromCache||!p||p.approved!==true||p.blocked===true||!p.name||!p.team)throw Error('승인된 JAGOS 계정을 확인하지 못했어요.');
+ return p;
+}
+function loginIdEmail(id){
+ const n=String(id||'').normalize('NFKC').trim().toLowerCase().replace(/[^가-힣a-z0-9._-]/g,'').slice(0,20);
+ if(!n)throw Error('아이디를 입력해 주세요.');
+ if(/^[a-z0-9._-]+$/.test(n))return Promise.resolve('jagos-'+n+'@jagos.app');
+ return crypto.subtle.digest('SHA-256',new TextEncoder().encode(n)).then(d=>'jagos-'+Array.from(new Uint8Array(d),b=>b.toString(16).padStart(2,'0')).join('')+'@jagos.app');
+}
+async function selectAuthorizedDeviceRecords(uid,profile,device,transferClaims=false){
+ const still=()=>dutyAuth.currentUser?.uid===uid;
+ const mainRef=doc(db,'jasDutySchedule','main-claims');
+ if(transferClaims){
+   // Only transfer MAIN claims explicitly owned by this exact local device.
+   const localMains=(state.mains||[]).map(m=>m.unit+'::'+m.name);
+   await runTransaction(db,async tx=>{
+     const snap=await tx.get(mainRef);if(!still())throw Error('계정이 변경됐어요.');
+     const claims=snap.data()?.claims||{},patch={};
+     for(const key of localMains){const c=claims[key];if(c?.ownerId===mainDeviceId)patch[key]={...c,ownerId:uid};}
+     if(Object.keys(patch).length)tx.set(mainRef,{claims:patch,updatedAt:serverTimestamp()},{merge:true});
+   });
+ }
+ const claimSnap=await getDoc(mainRef);if(!still()||claimSnap.metadata?.fromCache)throw Error('MAIN 조 연결 상태를 확인하지 못했어요.');
+ const ownUnits=new Set(Object.values(claimSnap.data()?.claims||{}).filter(c=>c?.ownerId===uid).map(c=>c.unit));
+ const records={},months={};
+ for(const [k,value] of Object.entries(device)){
+   const date=k.slice(-10),month=date.slice(0,7),name=k.slice(0,-12);
+   if(!months[month]){const roster=await getDoc(doc(db,'jasDutySchedule',month));if(roster.metadata?.fromCache)throw Error('근무표 연결 상태를 확인해 주세요.');months[month]=roster.data()||{};}
+   if(!still())throw Error('계정이 변경됐어요.');
+   const roster=months[month].people||{};
+   const matches=Object.entries(roster).filter(([,names])=>Array.isArray(names)&&names.includes(name)).map(([unit])=>unit);
+   if(matches.length!==1)continue;
+   const unit=matches[0],self=name===String(profile.name).trim()&&unit.replace(/조$/,'')===String(profile.team).replace(/조$/,'');
+   if(self||ownUnits.has(unit))records[k]=value;
+ }
+ return records;
+}
+async function importMissingDevice(uid,records){
+ let count=0,conflicts=0;
+ const months={};
+ for(const [key,value] of Object.entries(records)){const m=key.slice(-10,-3);(months[m]??={})[key]=value;}
+ for(const [month,entries] of Object.entries(months)){
+  const ref=doc(db,'jasUserOvertime',uid,'months',month);
+  const result=await runTransaction(db,async tx=>{
+   const old=(await tx.get(ref)).data()||{};
+   if(dutyAuth.currentUser?.uid!==uid||old.userId&&old.userId!==uid)throw Error('계정이 변경됐어요.');
+   const missing={},sameOrConflict=Object.entries(entries).filter(([key,value])=>{
+    if(Object.hasOwn(old.overtime||{},key))return Number(old.overtime[key])!==value;
+    missing[key]=value;return false;
+   });
+   if(Object.keys(missing).length)tx.set(ref,{userId:uid,overtime:missing,updatedAt:serverTimestamp()},{merge:true});
+   return {count:Object.keys(missing).length,conflicts:sameOrConflict.length};
+  });count+=result.count;conflicts+=result.conflicts;
+ }
+ return {count,conflicts};
+}
+async function refreshLinkedMode(user){
+ authProfile=null;
+ if(!user||linkedUid()!==user.uid){await window.jas1SetLinked('','');return;}
+ try{
+  authProfile=await approvedProfile(user.uid);
+  if(dutyAuth.currentUser?.uid!==user.uid||linkedUid()!==user.uid)return;
+  const deviceAllowed=localStorage.getItem('JAS1_DEVICE_CONFIRMED_'+user.uid)==='1';
+  let records={};if(deviceAllowed)try{records=await selectAuthorizedDeviceRecords(user.uid,authProfile,await snapshotDeviceRecords());}catch(error){console.warn('JAS1 legacy fallback',error);}
+  if(dutyAuth.currentUser?.uid===user.uid&&linkedUid()===user.uid){await window.jas1SetLinked(user.uid,authProfile.name,records);refreshAutomaticOvertime(true);}
+ }catch(error){await window.jas1SetLinked('','');linkStatus('계정 확인 실패 · 기존 기기 기록은 유지됩니다.');}
+}
+document.getElementById('jasLinkBtn').onclick=()=>{
+ linkModal.classList.add('show');
+ document.getElementById('jasLinkLogin').hidden=!!dutyAuth.currentUser;
+ document.getElementById('jasLinkAccount').textContent=dutyAuth.currentUser?'현재 로그인 계정 확인 가능':'JAGOS와 같은 아이디·비밀번호로 연결하세요.';
+ if(isJas1Linked())linkStatus('JAGOS 개인 연장 기록과 연동 중입니다.');
+};
+document.getElementById('jasLinkClose').onclick=()=>linkModal.classList.remove('show');
+document.getElementById('jasLinkBackup').onclick=downloadDeviceBackup;
+document.getElementById('jasLinkDevice').onclick=async()=>{try{localStorage.removeItem(LINK_UID_KEY);}catch(_){}await window.jas1SetLinked('','');linkModal.classList.remove('show');};
+document.getElementById('jasLinkApply').onclick=async()=>{
+ if(linkBusy)return;linkBusy=true;const b=document.getElementById('jasLinkApply');b.disabled=true;
+ try{
+  linkStatus('기존 기록 백업 확인 중…');
+  const {records}=await backupDeviceRecords();
+  let user=dutyAuth.currentUser;
+  if(!user){
+   const id=document.getElementById('jasLinkId').value,password=document.getElementById('jasLinkPassword').value;
+   user=(await signInWithEmailAndPassword(dutyAuth,await loginIdEmail(id),password)).user;document.getElementById('jasLinkPassword').value='';
+  }
+  const uid=user.uid,profile=await approvedProfile(uid);
+  let allowed={},result={count:0,conflicts:0};
+  if(document.getElementById('jasLinkOwnRecords').checked){
+    allowed=await selectAuthorizedDeviceRecords(uid,profile,records,true);
+    result=await importMissingDevice(uid,allowed);
+    localStorage.setItem('JAS1_DEVICE_CONFIRMED_'+uid,'1');
+  }
+  if(dutyAuth.currentUser?.uid!==uid)throw Error('계정이 변경됐어요.');
+  localStorage.setItem(LINK_UID_KEY,uid);authProfile=profile;
+  await window.jas1SetLinked(uid,profile.name,allowed);refreshAutomaticOvertime(true);
+  linkStatus('연동 완료 · '+result.count+'건 새로 연결'+(result.conflicts?' · 기존 계정 값과 다른 '+result.conflicts+'건은 계정 값 유지':'')+' · 원본 보존');
+ }catch(error){linkStatus('연결 실패 · '+(error.message||error.code||'연결을 확인해 주세요.')+' · 기존 기기 기록 유지');}
+ finally{linkBusy=false;b.disabled=false;}
+};
+onAuthStateChanged(dutyAuth,refreshLinkedMode);
+
+backupDeviceRecords().catch(error=>console.warn("JAS1 backup",error));
 window.dispatchEvent(new Event("jasFirebaseReady"));
 </script>
 
 
 <script id="v29-cache-refresh">
-window.__JAS_BUILD__ = "v55";
+window.__JAS_BUILD__ = "v56";
 if(parent===window&&"serviceWorker" in navigator){
   window.addEventListener("load",()=>{
-    navigator.serviceWorker.register("./sw.js?v=47").catch(()=>{});
+    navigator.serviceWorker.register("./sw.js?v=56").catch(()=>{});
   },{once:true});
 }
 </script>
 
-</body>
+<style id="jas1-link-polish">
+#calendar .code,#calendar .groupCommonCode{transform:translateY(-3px)}
+#calendar .dayOvertime{transform:translateY(-5px);position:relative;z-index:1;text-decoration:none!important}
+@media(max-width:600px){#calendar .code,#calendar .groupCommonCode{transform:translateY(-4px)}#calendar .dayOvertime{transform:translateY(-7px)}}
+#jasLinkModal #jasLinkLogin{display:grid;gap:7px;margin:12px 0}
+#jasLinkModal #jasLinkLogin[hidden]{display:none!important}
+#jasLinkModal input:not([type=checkbox]){width:100%;min-height:42px;padding:8px;border-radius:10px;font-size:16px}
+.jasLinkConfirm{display:flex;gap:8px;align-items:flex-start;font-size:12px;line-height:1.4;margin:12px 0}
+#jasLinkFeedback,#jasLinkAccount{font-size:12px;white-space:normal;overflow-wrap:anywhere;margin:8px 0}
+</style></body>
 </html>
